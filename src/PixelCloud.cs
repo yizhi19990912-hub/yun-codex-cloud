@@ -11,7 +11,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
-using System.Windows.Automation;
 using System.Windows.Forms;
 
 static class Program
@@ -70,10 +69,7 @@ static class Program
                 Widget.FormatCountdown(TimeSpan.FromSeconds(-1)) != "00:00:00")
                 throw new InvalidOperationException("The battery countdown does not preserve total hours or seconds.");
             var target = Native.CodexWindow();
-            var geometry = new List<string>();
-            var composer = Native.FindComposer(target, geometry);
             var activity = CloudActivityReader.Read();
-            bool activeTurn = activity.Busy || Native.IsGenerating(target);
             var status = Quota.ReadAsync().GetAwaiter().GetResult();
             int fiveHourInset = Widget.FiveHourInset(status);
             using (var preview = new Bitmap(2 * (Widget.ExpandedDisplayWidth + fiveHourInset), 2 * Widget.DisplayHeight))
@@ -90,12 +86,11 @@ static class Program
             var cloud = Native.FindWindow(null, "Codex 像素云");
             var weekly = status == null ? null : status.Weekly;
             var fiveHour = status == null ? null : status.FiveHour;
-            File.WriteAllText(args[1], string.Format("window={0}\r\ncomposer={1}\r\nweekly={2}\r\nreset={3:o}\r\ncloud={4}\r\ncloudBounds={5}\r\nactiveTurn={6}\r\nlastRecognizedTool={7}\r\nrecentError={8}\r\ncloudShown={9}\r\nfiveHour={10}\r\nfiveHourReset={11:o}\r\n",
-                target, composer, weekly == null ? "unavailable" : weekly.Left + "%", weekly == null ? DateTime.MinValue : weekly.Reset,
-                cloud, cloud == IntPtr.Zero ? Rectangle.Empty : Native.Bounds(cloud), activeTurn, activity.Tool,
+            File.WriteAllText(args[1], string.Format("window={0}\r\nweekly={1}\r\nreset={2:o}\r\ncloud={3}\r\ncloudBounds={4}\r\nactiveTurn={5}\r\nlastRecognizedTool={6}\r\nrecentError={7}\r\ncloudShown={8}\r\nfiveHour={9}\r\nfiveHourReset={10:o}\r\n",
+                target, weekly == null ? "unavailable" : weekly.Left + "%", weekly == null ? DateTime.MinValue : weekly.Reset,
+                cloud, cloud == IntPtr.Zero ? Rectangle.Empty : Native.Bounds(cloud), activity.Busy, activity.Tool,
                 DateTime.UtcNow - activity.FailureWhen < TimeSpan.FromSeconds(8), cloud != IntPtr.Zero && Native.IsWindowVisible(cloud),
                 fiveHour == null ? "unavailable" : fiveHour.Left + "%", fiveHour == null ? DateTime.MinValue : fiveHour.Reset));
-            File.AppendAllLines(args[1], geometry);
             return;
         }
         bool first;
@@ -124,15 +119,6 @@ static class Program
             CloudArt.DayFish(true, true, CloudArt.IdleDelay + CloudArt.SpinDuration) != 0 ||
             CloudArt.DayFish(false, false, CloudArt.IdleDelay + CloudArt.SpinDuration) != 0)
             throw new InvalidOperationException("Tool mapping or idle schedule failed its check.");
-        var window = new Rectangle(0, 0, 1000, 720);
-        var input = new Rectangle(113, 622, 762, 43);
-        var collapsed = new Rectangle(100, 607, 788, 105);
-        var withAttachment = Rectangle.FromLTRB(collapsed.Left, 455, collapsed.Right, collapsed.Bottom);
-        if (!Native.IsComposerShell(collapsed, input, window, 1) ||
-            !Native.IsComposerShell(withAttachment, input, window, 1) ||
-            Native.IsComposerShell(window, input, window, 1))
-            throw new InvalidOperationException("The composer outer edge must include attached images.");
-
         Directory.CreateDirectory(folder);
         var tools = new[] { CloudTool.Search, CloudTool.Terminal, CloudTool.Edit, CloudTool.Preview, CloudTool.Browser,
             CloudTool.Reconnect, CloudTool.Draw, CloudTool.Delegate, CloudTool.Compact, CloudTool.None, CloudTool.None,
@@ -387,8 +373,6 @@ sealed class Quota
     }
 }
 
-enum DesktopActivity { Idle, Generating, Reconnecting }
-
 static class Native
 {
     [StructLayout(LayoutKind.Sequential)] internal struct Rect { internal int Left, Top, Right, Bottom; }
@@ -396,6 +380,7 @@ static class Native
     internal delegate bool EnumWindow(IntPtr window, IntPtr value);
     [DllImport("user32.dll")] internal static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr FindWindow(string windowClass, string title);
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
     [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr h);
@@ -421,7 +406,7 @@ static class Native
         return Rectangle.FromLTRB(b.Left, b.Top, b.Right, b.Bottom);
     }
 
-    static bool IsCodex(IntPtr h)
+    internal static bool IsCodex(IntPtr h)
     {
         if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return false;
         uint id;
@@ -439,8 +424,8 @@ static class Native
 
     internal static IntPtr CodexWindow()
     {
-        var front = GetForegroundWindow();
-        if (IsCodex(front)) return front;
+        var front = CodexForeground(GetForegroundWindow());
+        if (front != IntPtr.Zero) return front;
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, value) => {
             if (!IsCodex(h)) return true;
@@ -450,136 +435,13 @@ static class Native
         return found;
     }
 
-    static IntPtr composerWindow;
-    static AutomationElement composerInput;
-    static AutomationElement composerShell;
-
-    static Rectangle BoundsOf(AutomationElement element)
+    internal static IntPtr CodexForeground(IntPtr foreground)
     {
-        var bounds = element.Current.BoundingRectangle;
-        return bounds.IsEmpty || element.Current.IsOffscreen ? Rectangle.Empty :
-            Rectangle.FromLTRB((int)bounds.Left, (int)bounds.Top, (int)bounds.Right, (int)bounds.Bottom);
+        var owner = GetAncestor(foreground, 3); // GA_ROOTOWNER
+        if (owner != foreground && IsCodex(owner)) return owner;
+        return IsCodex(foreground) ? foreground : IntPtr.Zero;
     }
 
-    static Rectangle ComposerInputBounds(AutomationElement element, Rectangle window)
-    {
-        var bounds = BoundsOf(element);
-        return element.Current.IsKeyboardFocusable && bounds.Width >= 100 && bounds.Height <= window.Height * .60
-            && bounds.Bottom >= window.Top + window.Height * .54 && window.Contains(bounds) ? bounds : Rectangle.Empty;
-    }
-
-    internal static bool IsComposerShell(Rectangle rect, Rectangle input, Rectangle window, float scale)
-    {
-        // Attachments increase the space above the edit control while the toolbar stays below it.
-        int footer = rect.Bottom - input.Bottom;
-        return window.Contains(rect) && rect.Contains(input) && rect.Top < input.Top
-            && footer >= 18 * scale && footer <= 110 * scale && rect.Width - input.Width <= 90 * scale;
-    }
-
-    internal static Rectangle FindComposer(IntPtr h, List<string> geometry = null)
-    {
-        if (h == IntPtr.Zero) return Rectangle.Empty;
-        try
-        {
-            var window = Bounds(h);
-            if (composerWindow != h) { composerWindow = h; composerInput = null; composerShell = null; }
-            Rectangle inputBounds = composerInput == null ? Rectangle.Empty : ComposerInputBounds(composerInput, window);
-            if (inputBounds.IsEmpty)
-            {
-                var root = AutomationElement.FromHandle(h);
-                var entries = root.FindAll(TreeScope.Descendants, new OrCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document)));
-                composerInput = null;
-                composerShell = null;
-                foreach (AutomationElement element in entries)
-                {
-                    var candidate = ComposerInputBounds(element, window);
-                    if (candidate.Width > inputBounds.Width) { inputBounds = candidate; composerInput = element; }
-                }
-            }
-            if (composerInput == null) return Rectangle.Empty;
-            if (geometry != null) geometry.Add("input=" + inputBounds);
-            float dpiScale = Math.Max(96, GetDpiForWindow(h)) / 96f;
-            if (composerShell != null)
-            {
-                var cached = BoundsOf(composerShell);
-                if (IsComposerShell(cached, inputBounds, window, dpiScale))
-                {
-                    if (geometry != null) geometry.Add("composerShell=" + cached);
-                    return cached;
-                }
-                composerShell = null;
-            }
-            var walker = TreeWalker.RawViewWalker;
-            var container = walker.GetParent(composerInput);
-            for (int depth = 0; container != null && depth < 8; depth++, container = walker.GetParent(container))
-            {
-                var rect = BoundsOf(container);
-                if (geometry != null) geometry.Add("parent=" + rect);
-                if (!IsComposerShell(rect, inputBounds, window, dpiScale)) continue;
-                composerShell = container;
-                if (geometry != null) geometry.Add("composerShell=" + rect);
-                return rect;
-            }
-            return inputBounds;
-        }
-        catch (Exception) { composerInput = null; composerShell = null; return Rectangle.Empty; }
-    }
-
-    internal static bool IsGenerating(IntPtr h)
-    {
-        if (h == IntPtr.Zero) return false;
-        try
-        {
-            var window = Bounds(h);
-            var names = new[] { "Stop", "Stop generating", "Stop response", "Interrupt", "Interrupt turn", "停止", "停止生成", "停止回复", "中断", "停止响应" };
-            var labels = names.Select(name => (Condition)new PropertyCondition(AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase)).ToArray();
-            var control = new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button), new OrCondition(labels));
-            var buttons = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, control);
-            foreach (AutomationElement button in buttons)
-            {
-                var bounds = button.Current.BoundingRectangle;
-                if (!bounds.IsEmpty && !button.Current.IsOffscreen && bounds.Top > window.Top + window.Height * .57) return true;
-            }
-        }
-        catch (Exception) { }
-        return false;
-    }
-
-    static readonly string[] ReconnectPrefixes =
-        { "正在重新连接", "正在连接", "重新连接", "Reconnecting", "Connecting" };
-    static readonly Condition ReconnectStatus = new OrCondition(ReconnectPrefixes
-        .SelectMany(prefix => new[] { prefix, prefix + "...", prefix + "…" }.SelectMany(label =>
-            new[] { label }.Concat(Enumerable.Range(1, 5).Select(attempt => label + " " + attempt + "/5"))))
-        .Select(label => (Condition)new PropertyCondition(AutomationElement.NameProperty, label, PropertyConditionFlags.IgnoreCase))
-        .ToArray());
-
-    internal static bool IsReconnecting(IntPtr h)
-    {
-        if (h == IntPtr.Zero) return false;
-        try
-        {
-            var matches = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, ReconnectStatus);
-            foreach (AutomationElement match in matches)
-            {
-                var current = match.Current;
-                if (!current.IsOffscreen && !current.BoundingRectangle.IsEmpty &&
-                    (current.ControlType == ControlType.Text || current.ControlType == ControlType.Group ||
-                    current.ControlType == ControlType.StatusBar)) return true;
-            }
-        }
-        catch (ElementNotAvailableException) { }
-        catch (COMException) { }
-        catch (InvalidOperationException) { }
-        return false;
-    }
-
-    internal static DesktopActivity ReadDesktopActivity(IntPtr window, bool needGenerating)
-    {
-        if (IsReconnecting(window)) return DesktopActivity.Reconnecting;
-        return needGenerating && IsGenerating(window) ? DesktopActivity.Generating : DesktopActivity.Idle;
-    }
 }
 
 sealed class CloudLayer : IDisposable
@@ -661,10 +523,13 @@ sealed class CloudLayer : IDisposable
 
 sealed class Widget : Form
 {
+    const uint NoActivate = 0x0010, ShowLayer = 0x0040;
+    static readonly IntPtr TopmostWindow = new IntPtr(-1);
+    static readonly uint WidgetProcessId = (uint)Process.GetCurrentProcess().Id;
     const int CompletionLoop = 1200, CompletionMotion = 1050, CompletionRepeats = 3;
     internal const int CompletionDuration = CompletionLoop * CompletionRepeats;
-    const int CloudSize = 40, IconWidth = 46, FullWidth = 112, HeightDip = 54, SnapDip = 34;
-    const int ToolHoldDuration = 3000;
+    const int CloudSize = 40, IconWidth = 46, FullWidth = 112, HeightDip = 54;
+    const int ToolHoldDuration = 3000, InputQuietPeriod = 400;
     internal const float MascotScale = 1.5f;
     internal const int IconDisplayWidth = (int)(IconWidth * MascotScale);
     internal const int DisplayHeight = (int)(HeightDip * MascotScale);
@@ -719,23 +584,19 @@ sealed class Widget : Form
     readonly CompletionCue completion = new CompletionCue();
     readonly SoundPlayer completionSound = new SoundPlayer(new MemoryStream(CompletionCue.Sound(), false));
     readonly SoundPlayer rainSound = new SoundPlayer(new MemoryStream(CompletionCue.KeyboardRainSound(), false));
-    IntPtr target;
-    IntPtr activityTarget, composerTarget;
-    Rectangle composer, lastBounds;
-    Point down, pointerOffset, freePoint;
+    IntPtr target, checkedForeground;
+    IntPtr activityTarget;
+    Point down, pointerOffset, lastPointer;
+    Point? freePoint;
     bool freePointRelative;
-    bool pressed, dragging, heldAction, attachRight = true;
+    bool pressed, dragging, heldAction;
     long pressedAt, rainAt = -10000;
-    string anchor = "top";
-    long jumpAt = -1000, completedAt = -1, pendingCompletion = -1, hideAt, nextQuota, nextComposer, nextBusy, nextWindow;
-    long reconnectAt = -1, nextDesktopCheck, lastForegroundInput = -10000, nextPaint;
+    long jumpAt = -1000, completedAt = -1, pendingCompletion = -1, hideAt, nextQuota, nextBusy, nextWindow;
+    long reconnectAt = -1, reconnectUntil, lastForegroundInput = -10000, nextPaint;
     long failureAt = -10000;
-    DateTime seenFailure;
+    DateTime seenFailure, seenRetry;
     readonly DateTime listeningSince = DateTime.UtcNow;
     long lastInteraction, toolStarted, toolVisibleUntil;
-    IntPtr desktopCheckTarget;
-    DesktopActivity desktopActivity;
-    bool logBusy;
     uint lastInputTick;
     string displayedCall;
     DateTime displayedToolWhen;
@@ -746,9 +607,7 @@ sealed class Widget : Form
     float scale = 1;
     Quota quota;
     Task<Quota> quotaRequest;
-    Task<Rectangle> composerRequest;
     Task<CloudActivity> activityRequest;
-    Task<DesktopActivity> desktopRequest;
 
     internal Widget()
     {
@@ -763,7 +622,7 @@ sealed class Widget : Form
         ReadPosition();
         var menu = new ContextMenuStrip();
         bool chinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
-        menu.Items.Add(chinese ? "贴回窗口上方" : "Dock at window top", null, (sender, e) => { anchor = "top"; SavePosition(); });
+        menu.Items.Add(chinese ? "重置位置" : "Reset position", null, (sender, e) => { freePoint = null; SavePosition(); });
         menu.Items.Add(chinese ? "退出像素云" : "Quit Yun Cloud", null, (sender, e) => Close());
         ContextMenuStrip = menu;
         MouseDown += StartDrag;
@@ -787,11 +646,11 @@ sealed class Widget : Form
             var fields = File.ReadAllText(PositionFile).Split(',');
             int x, y;
             if (fields.Length != 4 && fields.Length != 5 || !int.TryParse(fields[1], out x) || !int.TryParse(fields[2], out y)) return;
-            if (!new[] { "top", "bottom", "left", "right", "composer", "free" }.Contains(fields[0])) return;
-            anchor = fields[0];
+            bool legacyDock = fields[0] != "free";
+            if (legacyDock && (x == 0 && y == 0 ||
+                !new[] { "top", "bottom", "left", "right", "composer", "composer-left", "composer-right" }.Contains(fields[0]))) return;
             freePoint = new Point(x, y);
-            freePointRelative = fields.Length == 5 && fields[4] == "relative";
-            attachRight = fields[3] == "right";
+            freePointRelative = legacyDock || fields.Length == 5 && fields[4] == "relative";
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -801,9 +660,10 @@ sealed class Widget : Form
     {
         try
         {
-            string position = string.Join(",", anchor, freePoint.X.ToString(), freePoint.Y.ToString(), attachRight ? "right" : "left");
-            if (anchor == "free" && freePointRelative) position += ",relative";
-            File.WriteAllText(PositionFile, position);
+            if (freePoint.HasValue)
+                File.WriteAllText(PositionFile, string.Format("free,{0},{1},right,relative", freePoint.Value.X, freePoint.Value.Y));
+            else
+                File.Delete(PositionFile);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -825,11 +685,18 @@ sealed class Widget : Form
     void Tick(object sender, EventArgs e)
     {
         long now = age.ElapsedMilliseconds;
-        if (now >= nextWindow) { nextWindow = now + 650; target = Native.CodexWindow(); }
-        var bounds = target == IntPtr.Zero ? Rectangle.Empty : Native.Bounds(target);
         var foreground = Native.GetForegroundWindow();
-        bool ownerForeground = target != IntPtr.Zero && (foreground == target || foreground == Handle);
-        bool codexActive = ownerForeground && Native.IsWindowVisible(target) && !Native.IsIconic(target);
+        bool foregroundChanged = foreground != checkedForeground;
+        if (foregroundChanged || now >= nextWindow)
+        {
+            checkedForeground = foreground;
+            nextWindow = now + 3000;
+            uint process;
+            Native.GetWindowThreadProcessId(foreground, out process);
+            if (process != WidgetProcessId) target = Native.CodexForeground(foreground);
+        }
+        var bounds = target == IntPtr.Zero ? Rectangle.Empty : Native.Bounds(target);
+        bool codexActive = target != IntPtr.Zero && Native.IsWindowVisible(target) && !Native.IsIconic(target);
         if (codexActive && BeginLongPress(now, Capture))
         {
             try { rainSound.Play(); }
@@ -838,41 +705,41 @@ sealed class Widget : Form
         if (target != IntPtr.Zero && foreground == target)
         {
             uint input = Native.LastInputTick();
+            var pointer = Cursor.Position;
             if (input != 0 && input != lastInputTick)
             {
                 lastInputTick = input;
-                if (now - lastForegroundInput >= 1800) nextComposer = Math.Min(nextComposer, now + 160);
-                lastInteraction = lastForegroundInput = now;
+                lastInteraction = now;
+                if (pointer == lastPointer) lastForegroundInput = now;
             }
+            lastPointer = pointer;
         }
-        if (desktopRequest != null && desktopRequest.IsCompleted)
-        {
-            var status = desktopRequest.GetAwaiter().GetResult();
-            if (ownerForeground && desktopCheckTarget == target) desktopActivity = status;
-            desktopRequest = null;
-        }
-        if (!ownerForeground || desktopCheckTarget != target) desktopActivity = DesktopActivity.Idle;
-        if (desktopActivity == DesktopActivity.Reconnecting)
-        {
-            if (reconnectAt < 0) reconnectAt = now;
-        }
-        else reconnectAt = -1;
+        bool inputQuiet = now - lastForegroundInput >= InputQuietPeriod;
+        if (!codexActive || now >= reconnectUntil) reconnectAt = -1;
         if (quotaRequest != null && quotaRequest.IsCompleted)
         {
             var result = quotaRequest.GetAwaiter().GetResult();
             if (result != null) quota = result;
             quotaRequest = null;
         }
-        if ((Expanded || nextQuota == 0) && quotaRequest == null && now >= nextQuota)
+        if (codexActive && inputQuiet && Expanded && quotaRequest == null && now >= nextQuota)
         {
             nextQuota = now + 60000;
             quotaRequest = Task.Run(() => Quota.ReadAsync());
         }
         if (activityRequest != null && activityRequest.IsCompleted)
         {
-            bool attached = target != IntPtr.Zero && target == activityTarget && Native.IsWindowVisible(target);
+            bool attached = codexActive && target == activityTarget;
             var sample = activityRequest.GetAwaiter().GetResult();
-            logBusy = attached && sample.Busy;
+            if (attached && sample.RetryWhen > seenRetry)
+            {
+                seenRetry = sample.RetryWhen;
+                if (seenRetry >= listeningSince && DateTime.UtcNow - seenRetry < TimeSpan.FromSeconds(5))
+                {
+                    if (reconnectAt < 0) reconnectAt = now;
+                    reconnectUntil = now + ToolHoldDuration;
+                }
+            }
             if (attached && sample.FailureWhen > seenFailure)
             {
                 seenFailure = sample.FailureWhen;
@@ -882,13 +749,9 @@ sealed class Widget : Form
             var signal = sample.Turn;
             bool freshEnd = signal != null && signal.Stage != TurnStage.Started &&
                 signal.When >= listeningSince && DateTime.UtcNow - signal.When < TimeSpan.FromSeconds(12);
-            if (freshEnd)
-            {
-                reconnectAt = -1;
-                desktopActivity = DesktopActivity.Idle;
-            }
+            if (freshEnd && signal.When >= seenRetry) reconnectAt = -1;
             latestMotion = attached ? sample : null;
-            if (completion.Observe(sample.Busy || desktopActivity != DesktopActivity.Idle, now, attached,
+            if (completion.Observe(sample.Busy, now, attached,
                 freshEnd && reconnectAt < 0 ? signal : null)) pendingCompletion = now;
             else if (completion.Busy)
             {
@@ -898,7 +761,7 @@ sealed class Widget : Form
             activityRequest = null;
         }
         UpdateToolMotion(latestMotion, now);
-        if (activityRequest == null && now >= nextBusy)
+        if (codexActive && inputQuiet && activityRequest == null && now >= nextBusy)
         {
             nextBusy = now + (completion.Busy || toolRunning ? 320 : 900);
             var handle = target;
@@ -906,30 +769,8 @@ sealed class Widget : Form
             activityRequest = Task.Run(() => CloudActivityReader.Read());
         }
         if (completion.Busy) lastInteraction = now;
-        if (composerRequest != null && composerRequest.IsCompleted)
-        {
-            var found = composerRequest.GetAwaiter().GetResult();
-            if (target == composerTarget && !found.IsEmpty) composer = found;
-            composerRequest = null;
-        }
-        if (composerTarget != target) { composer = Rectangle.Empty; nextComposer = 0; }
-        if (ownerForeground && composerRequest == null && desktopRequest == null && (bounds != lastBounds || now >= nextComposer))
-        {
-            var handle = target;
-            lastBounds = bounds;
-            composerTarget = handle;
-            nextComposer = now + (now - lastForegroundInput < 1800 || dragging ? 520 : 1900);
-            composerRequest = Task.Run(() => Native.FindComposer(handle));
-        }
-        if (ownerForeground && desktopRequest == null && composerRequest == null &&
-            now >= nextDesktopCheck && now - lastForegroundInput >= 260)
-        {
-            var handle = target;
-            bool needGenerating = !logBusy;
-            desktopCheckTarget = handle;
-            nextDesktopCheck = now + (completion.Busy || reconnectAt >= 0 ? 1300 : 1900);
-            desktopRequest = Task.Run(() => Native.ReadDesktopActivity(handle, needGenerating));
-        }
+        int tickInterval = codexActive ? 45 : 200;
+        if (timer.Interval != tickInterval) timer.Interval = tickInterval;
         if (!codexActive)
         {
             if (pressed)
@@ -948,7 +789,7 @@ sealed class Widget : Form
             S(rains ? (int)Math.Ceiling(IconDisplayWidth * CloudArt.RainScale) :
                 Expanded ? ExpandedDisplayWidth + cloudInset : IconDisplayWidth),
             S(rains ? (int)Math.Ceiling(DisplayHeight * CloudArt.RainScale) : DisplayHeight));
-        var position = dragging ? Location : DockAt(anchor, bounds);
+        var position = dragging ? Location : PositionInWindow(bounds);
         if (!dragging) position.Offset(-S(cloudInset), 0);
         if (rains && !dragging) position.Offset(-(size.Width - S(IconDisplayWidth)) / 2, S(DisplayHeight) - size.Height);
         Point fitted;
@@ -957,9 +798,10 @@ sealed class Widget : Form
             HideCompanion();
             return;
         }
+        bool restoreLayer = !layerVisible || !Native.IsWindowVisible(Handle) || foregroundChanged;
         if (Width != size.Width || Height != size.Height) nextPaint = 0;
-        if (Location != fitted || Size != size)
-            Native.SetWindowPos(Handle, new IntPtr(-1), fitted.X, fitted.Y, size.Width, size.Height, 0x0010);
+        if (!restoreLayer && (Location != fitted || Size != size))
+            Native.SetWindowPos(Handle, TopmostWindow, fitted.X, fitted.Y, size.Width, size.Height, NoActivate);
         if (pendingCompletion >= 0 && now - rainAt >= CloudArt.RainDuration && now - failureAt >= CloudArt.FailureDuration)
         {
             if (now - pendingCompletion < 15000)
@@ -973,14 +815,16 @@ sealed class Widget : Form
         bool animating = completion.Busy || now < toolVisibleUntil || toolRunning || dragging || reconnectAt >= 0 ||
             now - jumpAt < 380 || now - rainAt < CloudArt.RainDuration ||
             now - failureAt < CloudArt.FailureDuration ||
-            completedAt >= 0 && now - completedAt < CompletionDuration || now - lastInteraction >= CloudArt.IdleDelay;
-        if (!layerVisible || now >= nextPaint)
+            completedAt >= 0 && now - completedAt < CompletionDuration;
+        // Keep the last frame while the user is typing.
+        if (restoreLayer || nextPaint == 0 || now >= nextPaint && (inputQuiet || pressed))
         {
-            nextPaint = now + (animating ? 40 : 115);
-            using (var g = layer.DrawAt(ClientSize)) PaintCompanion(g);
+            nextPaint = now + (animating ? 40 : now - lastInteraction >= CloudArt.IdleDelay ? 120 : 200);
+            using (var g = layer.DrawAt(size)) PaintCompanion(g);
             layer.Present(Handle, 255);
-            if (!layerVisible) Native.ShowWindow(Handle, 4);
-            layerVisible = true;
+            if (restoreLayer)
+                layerVisible = Native.SetWindowPos(Handle, TopmostWindow, fitted.X, fitted.Y, size.Width, size.Height,
+                    NoActivate | ShowLayer) && Native.IsWindowVisible(Handle);
         }
     }
 
@@ -1035,31 +879,20 @@ sealed class Widget : Form
         toolRunning = sample.ToolRunning && displayedCall == sample.CallId;
     }
 
-    Point DockAt(string side, Rectangle r)
+    Point PositionInWindow(Rectangle window)
     {
-        int width = S(ExpandedDisplayWidth);
-        if (side == "free")
+        if (!freePoint.HasValue)
+            return new Point(window.Right - S(ExpandedDisplayWidth) - S(148), window.Top + S(3));
+
+        Point offset = freePoint.Value;
+        if (!freePointRelative)
         {
-            if (!freePointRelative)
-            {
-                freePoint.Offset(-r.Left, -r.Top);
-                freePointRelative = true;
-                SavePosition();
-            }
-            return new Point(r.Left + freePoint.X, r.Top + freePoint.Y);
+            offset.Offset(-window.Left, -window.Top);
+            freePoint = offset;
+            freePointRelative = true;
+            SavePosition();
         }
-        if (side == "composer" && !composer.IsEmpty)
-        {
-            int x = attachRight ? composer.Right - width : composer.Left;
-            return new Point(x, composer.Top - S((int)((12 + CloudSize) * MascotScale)));
-        }
-        switch (side)
-        {
-            case "left": return new Point(r.Left + S(3), r.Top + S(82));
-            case "right": return new Point(r.Right - width - S(3), r.Top + S(82));
-            case "bottom": return new Point(r.Right - width - S(30), r.Bottom - S(DisplayHeight) - S(1));
-            default: return new Point(r.Right - width - S(148), r.Top + S(3));
-        }
+        return new Point(window.Left + offset.X, window.Top + offset.Y);
     }
 
     void StartDrag(object sender, MouseEventArgs e)
@@ -1102,24 +935,10 @@ sealed class Widget : Form
             return;
         }
         dragging = false;
-        int cloudLeft = Left + S(cloudInset);
-        var p = new Point(cloudLeft + S(IconDisplayWidth / 2), Top + S(DisplayHeight / 2));
         var window = target == IntPtr.Zero ? Rectangle.Empty : Native.Bounds(target);
-        freePoint = new Point(cloudLeft - window.Left, Top - window.Top);
+        if (window.IsEmpty) return;
+        freePoint = new Point(Left + S(cloudInset) - window.Left, Top - window.Top);
         freePointRelative = true;
-        anchor = "free";
-        if (!composer.IsEmpty && Rectangle.Inflate(composer, S(14), S(SnapDip)).Contains(p))
-        {
-            anchor = "composer";
-            attachRight = p.X >= composer.Left + composer.Width / 2;
-        }
-        else if (!window.IsEmpty && Rectangle.Inflate(window, S(SnapDip), S(SnapDip)).Contains(p))
-        {
-            var distances = new[] { Math.Abs(Top - window.Top), Math.Abs(Bottom - window.Bottom),
-                Math.Abs(cloudLeft - window.Left), Math.Abs(Right - window.Right) };
-            int nearest = distances.Min();
-            if (nearest <= S(SnapDip)) anchor = new[] { "top", "bottom", "left", "right" }[Array.IndexOf(distances, nearest)];
-        }
         SavePosition();
     }
 

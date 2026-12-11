@@ -1,11 +1,13 @@
 # 小云 · Yun Cloud
 
-一个贴在 Codex 聊天框旁的浅紫色像素桌宠。点一下看额度，长按会下代码雨。
-A lavender pixel cloud that sits by your Codex composer. Click to check your allowance, or press and hold for a tiny code shower.
+一个可以在 Codex 窗口里自由摆放的浅紫色像素桌宠。点一下看额度，长按会下代码雨。
+A lavender pixel cloud you can place anywhere inside the Codex window. Click to check your allowance, or press and hold for a tiny code shower.
 
 **[下载 Windows x64 版 · Download Windows x64](https://github.com/yizhi19990912-hub/yun-codex-cloud/releases/latest/download/YunCloud-Windows-x64.exe)** · [发布记录 / Releases](https://github.com/yizhi19990912-hub/yun-codex-cloud/releases)
 
 ![小云的动作展示 / Yun Cloud animation preview](motion.gif)
+
+[v1.0.1 更新说明 / Release notes](RELEASE-v1.0.1.md)
 
 ## 中文
 
@@ -13,7 +15,7 @@ A lavender pixel cloud that sits by your Codex composer. Click to check your all
 
 1. 打开 Windows 上的 **ChatGPT 桌面应用**，登录并切换到 **Codex**。
 2. 下载 **`YunCloud-Windows-x64.exe`**，放在你方便找到的文件夹里，双击运行。它是单文件便携版，无需安装或管理员权限。
-3. 回到 Codex 窗口。拖动小云可以贴到输入框、窗口边缘，或留在窗口内任意位置。右键可以重置位置或退出。
+3. 回到 Codex 窗口。把小云拖到窗口内你喜欢的位置。右键可以重置位置或退出。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -35,7 +37,7 @@ A lavender pixel cloud that sits by your Codex composer. Click to check your all
 
 1. Open the **ChatGPT desktop app for Windows**, sign in, and switch to **Codex**.
 2. Download **`YunCloud-Windows-x64.exe`**, save it in a folder you can find, and double-click. It's a portable executable with no installer or administrator access required.
-3. Return to the Codex window. Drag the cloud to snap it to the composer or a window edge, or leave it anywhere inside the window. Right-click to reset its position or quit.
+3. Return to the Codex window. Drag the cloud anywhere inside the window. Right-click to reset its position or quit.
 
 | Action | What happens |
 | --- | --- |

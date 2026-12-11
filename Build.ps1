@@ -55,8 +55,7 @@ try {
     $compilerOptions = @(
         '/nologo', '/optimize+', '/platform:x64', '/target:winexe', '/codepage:65001',
         '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll', '/reference:System.Web.Extensions.dll',
-        "/reference:$framework\WPF\WindowsBase.dll", "/reference:$framework\WPF\UIAutomationClient.dll",
-        "/reference:$framework\WPF\UIAutomationTypes.dll", "/win32icon:$iconPath",
+        "/win32icon:$iconPath",
         "/resource:$maskPath,CodexCloudLogo", "/out:$output"
     )
     $sources = @('PixelCloud.cs', 'CloudActivity.cs', 'CloudArt.cs', 'AssemblyInfo.cs') |

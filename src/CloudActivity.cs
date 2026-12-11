@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -12,6 +15,57 @@ enum CloudTool
 }
 
 enum TurnStage { Started, Completed, Interrupted }
+
+static class ResponseRetries
+{
+    static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    const int ReadOnly = 1, Row = 100;
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_open_v2(byte[] path, out IntPtr database, int flags, IntPtr vfs);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_prepare_v2(IntPtr database, byte[] sql, int length, out IntPtr statement, IntPtr tail);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_step(IntPtr statement);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern long sqlite3_column_int64(IntPtr statement, int column);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_finalize(IntPtr statement);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_close(IntPtr database);
+
+    internal static DateTime Latest(string home, Guid thread, DateTime turn, DateTime now)
+    {
+        string file = Path.Combine(home, "logs_2.sqlite");
+        if (!File.Exists(file)) return default(DateTime);
+        var cutoff = turn > now.AddSeconds(-8) ? turn : now.AddSeconds(-8);
+        long seconds = (long)(cutoff - Epoch).TotalSeconds;
+        // Only retrieve a timestamp from the active chat's retry records.
+        string sql = string.Format(CultureInfo.InvariantCulture,
+            "SELECT ts, ts_nanos FROM logs WHERE thread_id='{0:D}' AND ts >= {1} " +
+            "AND target='codex_core::responses_retry' AND level='WARN' ORDER BY ts DESC, ts_nanos DESC LIMIT 1",
+            thread, seconds);
+
+        IntPtr database = IntPtr.Zero, statement = IntPtr.Zero;
+        try
+        {
+            if (sqlite3_open_v2(Encoding.UTF8.GetBytes(file + "\0"), out database, ReadOnly, IntPtr.Zero) != 0 ||
+                sqlite3_prepare_v2(database, Encoding.UTF8.GetBytes(sql + "\0"), -1, out statement, IntPtr.Zero) != 0 ||
+                sqlite3_step(statement) != Row) return default(DateTime);
+            DateTime stamp = Epoch.AddSeconds(sqlite3_column_int64(statement, 0))
+                .AddTicks(sqlite3_column_int64(statement, 1) / 100);
+            return stamp >= cutoff && stamp <= now ? stamp : default(DateTime);
+        }
+        catch (DllNotFoundException) { return default(DateTime); }
+        catch (EntryPointNotFoundException) { return default(DateTime); }
+        catch (ArgumentOutOfRangeException) { return default(DateTime); }
+        finally
+        {
+            if (statement != IntPtr.Zero) sqlite3_finalize(statement);
+            if (database != IntPtr.Zero) sqlite3_close(database);
+        }
+    }
+}
 
 sealed class TurnSignal
 {
@@ -24,6 +78,7 @@ sealed class CloudActivity
     internal bool Busy;
     internal TurnSignal Turn;
     internal DateTime FailureWhen;
+    internal DateTime RetryWhen;
     internal CloudTool Tool;
     internal string CallId;
     internal DateTime ToolWhen;
@@ -54,7 +109,15 @@ static class CloudActivityReader
     }
 
     static readonly Dictionary<string, LogState> Cache = new Dictionary<string, LogState>(StringComparer.OrdinalIgnoreCase);
+    static readonly ConcurrentDictionary<string, byte> ChangedFiles =
+        new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 262144 };
+    static readonly Regex ThreadFileName = new Regex(
+        @"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?<id>[0-9a-f-]{36})(?:_|\.jsonl$)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    static FileSystemWatcher watcher;
+    static string watchedSessions;
+    static DateTime nextDiscovery;
     const int TailBytes = 192 * 1024;
 
     internal static CloudActivity Read()
@@ -74,14 +137,13 @@ static class CloudActivityReader
             DateTime now = DateTime.UtcNow;
             var sessions = new DirectoryInfo(Path.Combine(home, "sessions"));
             if (!sessions.Exists) return;
-            // The folders are named for creation time. An older chat keeps writing to the same file.
-            var files = sessions.EnumerateFiles("rollout-*.jsonl", SearchOption.AllDirectories)
-                .Where(file => file.LastWriteTimeUtc >= now.AddHours(-1))
-                .OrderByDescending(file => file.LastWriteTimeUtc).Take(16).ToArray();
+            var files = RecentFiles(sessions, now);
             var wanted = new HashSet<string>(files.Select(file => file.FullName), StringComparer.OrdinalIgnoreCase);
             foreach (string path in Cache.Keys.Where(path => !wanted.Contains(path)).ToArray()) Cache.Remove(path);
 
             ToolCall selected = null;
+            FileInfo retrySession = null;
+            DateTime activeTurn = default(DateTime);
             foreach (FileInfo file in files)
             {
                 LogState state;
@@ -95,7 +157,13 @@ static class CloudActivityReader
                     result.Turn = state.Turn;
                 if (state.FailureWhen > result.FailureWhen) result.FailureWhen = state.FailureWhen;
                 var openCall = state.Calls.LastOrDefault(call => call.Running);
-                result.Busy |= openCall != null || state.Busy && now - state.Modified < TimeSpan.FromMinutes(1);
+                bool busy = openCall != null || state.Busy && now - state.Modified < TimeSpan.FromMinutes(1);
+                result.Busy |= busy;
+                if (busy && state.Turn != null && state.Turn.Stage == TurnStage.Started && state.Turn.When > activeTurn)
+                {
+                    retrySession = file;
+                    activeTurn = state.Turn.When;
+                }
                 var usable = state.Calls.LastOrDefault(call => call.Running ||
                     now - (call.Ended == default(DateTime) ? call.When : call.Ended) < TimeSpan.FromSeconds(2));
                 if (state.Compaction != null && now - state.Compaction.When < TimeSpan.FromSeconds(5))
@@ -111,9 +179,58 @@ static class CloudActivityReader
                 result.ToolWhen = selected.When;
                 result.ToolRunning = selected.Running;
             }
+            if (retrySession != null)
+            {
+                Guid thread;
+                if (Guid.TryParseExact(ThreadFileName.Match(retrySession.Name).Groups["id"].Value, "D", out thread))
+                    result.RetryWhen = ResponseRetries.Latest(home, thread, activeTurn, now);
+            }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    static FileInfo[] RecentFiles(DirectoryInfo sessions, DateTime now)
+    {
+        if (!string.Equals(watchedSessions, sessions.FullName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (watcher != null) watcher.Dispose();
+            watcher = null;
+            watchedSessions = sessions.FullName;
+            nextDiscovery = default(DateTime);
+            Cache.Clear();
+            ChangedFiles.Clear();
+            try
+            {
+                watcher = new FileSystemWatcher(watchedSessions, "rollout-*.jsonl") {
+                    IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite };
+                watcher.Changed += OnSessionChange;
+                watcher.Created += OnSessionChange;
+                watcher.Renamed += OnSessionChange;
+                watcher.EnableRaisingEvents = true;
+            }
+            catch (IOException) { if (watcher != null) watcher.Dispose(); watcher = null; }
+            catch (UnauthorizedAccessException) { if (watcher != null) watcher.Dispose(); watcher = null; }
+        }
+        var paths = new HashSet<string>(Cache.Keys, StringComparer.OrdinalIgnoreCase);
+        DateTime cutoff = now.AddHours(-1);
+        if (now >= nextDiscovery)
+        {
+            // An older chat keeps writing to the folder it was created in.
+            foreach (var file in sessions.EnumerateFiles("rollout-*.jsonl", SearchOption.AllDirectories))
+                if (file.LastWriteTimeUtc >= cutoff) paths.Add(file.FullName);
+            nextDiscovery = now.AddSeconds(watcher == null ? 3 : 20);
+        }
+        byte ignored;
+        foreach (string path in ChangedFiles.Keys)
+            if (ChangedFiles.TryRemove(path, out ignored)) paths.Add(path);
+        return paths.Select(path => new FileInfo(path)).Where(file => file.Exists && file.LastWriteTimeUtc >= cutoff)
+            .OrderByDescending(file => file.LastWriteTimeUtc).Take(16).ToArray();
+    }
+
+    static void OnSessionChange(object sender, FileSystemEventArgs e)
+    {
+        ChangedFiles.TryAdd(e.FullPath, 0);
     }
 
     static LogState ReadTail(FileInfo file, LogState previous)
