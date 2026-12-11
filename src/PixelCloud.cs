@@ -530,6 +530,8 @@ sealed class Widget : Form
     internal const int CompletionDuration = CompletionLoop * CompletionRepeats;
     const int CloudSize = 40, IconWidth = 46, FullWidth = 112, HeightDip = 54;
     const int ToolHoldDuration = 3000, InputQuietPeriod = 400;
+    const int ClickBounceDuration = 380, ClickFrameInterval = 15;
+    const int QuotaRefreshInterval = 60000, QuotaRetryDelay = 15000, QuotaResultDisplayTime = 3000;
     internal const float MascotScale = 1.5f;
     internal const int IconDisplayWidth = (int)(IconWidth * MascotScale);
     internal const int DisplayHeight = (int)(HeightDip * MascotScale);
@@ -606,6 +608,7 @@ sealed class Widget : Form
     int visualFrame, cloudInset;
     float scale = 1;
     Quota quota;
+    bool quotaLoading;
     Task<Quota> quotaRequest;
     Task<CloudActivity> activityRequest;
 
@@ -715,18 +718,33 @@ sealed class Widget : Form
             lastPointer = pointer;
         }
         bool inputQuiet = now - lastForegroundInput >= InputQuietPeriod;
+        bool jumping = now - jumpAt < ClickBounceDuration;
         if (!codexActive || now >= reconnectUntil) reconnectAt = -1;
         if (quotaRequest != null && quotaRequest.IsCompleted)
         {
             var result = quotaRequest.GetAwaiter().GetResult();
-            if (result != null) quota = result;
+            if (result != null)
+            {
+                quota = result;
+                if (Expanded) nextPaint = 0;
+            }
+            else nextQuota = now + QuotaRetryDelay;
             quotaRequest = null;
         }
-        if (codexActive && inputQuiet && Expanded && quotaRequest == null && now >= nextQuota)
+        // Warm the cache once on entering Codex, then refresh when the battery is open.
+        bool expanded = Expanded;
+        bool canRequestQuota = expanded ? inputQuiet || jumping : nextQuota == 0 && inputQuiet;
+        if (codexActive && canRequestQuota && quotaRequest == null && now >= nextQuota)
         {
-            nextQuota = now + 60000;
+            nextQuota = now + QuotaRefreshInterval;
             quotaRequest = Task.Run(() => Quota.ReadAsync());
         }
+        bool loading = expanded && quotaRequest != null &&
+            (quota == null || quota.Weekly == null || quota.Weekly.Reset <= DateTime.UtcNow);
+        if (expanded && (loading || quotaLoading))
+            hideAt = Math.Max(hideAt, now + QuotaResultDisplayTime);
+        if (loading != quotaLoading) nextPaint = 0;
+        quotaLoading = loading;
         if (activityRequest != null && activityRequest.IsCompleted)
         {
             bool attached = codexActive && target == activityTarget;
@@ -769,7 +787,7 @@ sealed class Widget : Form
             activityRequest = Task.Run(() => CloudActivityReader.Read());
         }
         if (completion.Busy) lastInteraction = now;
-        int tickInterval = codexActive ? 45 : 200;
+        int tickInterval = codexActive ? (jumping ? ClickFrameInterval : 45) : 200;
         if (timer.Interval != tickInterval) timer.Interval = tickInterval;
         if (!codexActive)
         {
@@ -813,13 +831,13 @@ sealed class Widget : Form
         }
         visualFrame = (int)(now / 105);
         bool animating = completion.Busy || now < toolVisibleUntil || toolRunning || dragging || reconnectAt >= 0 ||
-            now - jumpAt < 380 || now - rainAt < CloudArt.RainDuration ||
+            rains ||
             now - failureAt < CloudArt.FailureDuration ||
             completedAt >= 0 && now - completedAt < CompletionDuration;
         // Keep the last frame while the user is typing.
-        if (restoreLayer || nextPaint == 0 || now >= nextPaint && (inputQuiet || pressed))
+        if (restoreLayer || jumping || nextPaint == 0 || now >= nextPaint && (inputQuiet || pressed))
         {
-            nextPaint = now + (animating ? 40 : now - lastInteraction >= CloudArt.IdleDelay ? 120 : 200);
+            nextPaint = now + (animating ? 40 : quotaLoading || now - lastInteraction >= CloudArt.IdleDelay ? 120 : 200);
             using (var g = layer.DrawAt(size)) PaintCompanion(g);
             layer.Present(Handle, 255);
             if (restoreLayer)
@@ -928,10 +946,10 @@ sealed class Widget : Form
         if (!dragging)
         {
             long now = age.ElapsedMilliseconds;
-            jumpAt = now;
+            lastInteraction = jumpAt = now;
             hideAt = now + 10000;
-            PlayBiu();
             Tick(sender, e);
+            PlayBiu();
             return;
         }
         dragging = false;
@@ -952,7 +970,7 @@ sealed class Widget : Form
     {
         g.ScaleTransform(scale, scale);
         long now = age.ElapsedMilliseconds;
-        double bounce = Math.Max(0, Math.Sin(Math.PI * Math.Min(1, (now - jumpAt) / 380.0))) * 6;
+        double bounce = Math.Max(0, Math.Sin(Math.PI * Math.Min(1, (now - jumpAt) / (double)ClickBounceDuration))) * 6;
         var cursor = PointToClient(Cursor.Position);
         var gaze = GazeAt(new Point((int)((cursor.X - S(cloudInset)) / (scale * MascotScale)), (int)(cursor.Y / (scale * MascotScale))),
             new Point(22, 30));
@@ -988,7 +1006,7 @@ sealed class Widget : Form
         }
         else if (!celebrating && showingTool) pose.Tool = activeTool;
         Draw(g, Expanded, completion.Busy, now % 6500 < 135 && now > 150,
-            lift, visualFrame, quota, gaze, celebration, pose, MascotScale, cloudInset);
+            lift, visualFrame, quota, gaze, celebration, pose, MascotScale, cloudInset, quotaLoading);
     }
 
     internal static int CompletionBounce(long elapsed)
@@ -1024,7 +1042,8 @@ sealed class Widget : Form
     }
 
     internal static void Draw(Graphics g, bool expanded, bool spinning, bool blink, int bounce, int frame,
-        Quota counter, Point gaze, long celebration, CloudPose pose = default(CloudPose), float mascotScale = 1, int cloudInset = 0)
+        Quota counter, Point gaze, long celebration, CloudPose pose = default(CloudPose), float mascotScale = 1,
+        int cloudInset = 0, bool quotaLoading = false)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
@@ -1040,7 +1059,7 @@ sealed class Widget : Form
             g.TranslateTransform(0, (int)Math.Round(HeightDip * (mascotScale - 1) / 2));
             DateTime now = DateTime.UtcNow;
             int weeklyLeft = cloudInset + BatteryLeft + (int)Math.Round(IconWidth * (mascotScale - 1));
-            DrawBattery(g, weeklyLeft, counter == null ? null : counter.Weekly, now, WeeklyBattery);
+            DrawBattery(g, weeklyLeft, counter == null ? null : counter.Weekly, now, WeeklyBattery, quotaLoading ? frame : -1);
             if (cloudInset > 0 && counter != null && counter.FiveHour != null)
                 DrawBattery(g, FiveHourBatteryLeft, counter.FiveHour, now, FiveHourBattery);
             g.Restore(battery);
@@ -1141,7 +1160,7 @@ sealed class Widget : Form
         }
     }
 
-    static void DrawBattery(Graphics g, int left, QuotaWindow quota, DateTime now, BatteryPalette palette)
+    static void DrawBattery(Graphics g, int left, QuotaWindow quota, DateTime now, BatteryPalette palette, int loadingFrame = -1)
     {
         var timeLeft = quota == null ? TimeSpan.Zero : quota.Reset - now;
         string remaining = timeLeft > TimeSpan.Zero ? quota.Left + "%" : "--%";
@@ -1175,6 +1194,16 @@ sealed class Widget : Form
                     g.FillPath(charge, fill);
             }
             g.DrawPath(border, shell);
+            if (loadingFrame >= 0)
+            {
+                int activeDot = loadingFrame / 2 % 3;
+                int centerX = left + BatteryWidth / 2;
+                int centerY = BatteryTop + BatteryHeight / 2;
+                for (int dot = 0; dot < 3; dot++)
+                    g.FillRectangle(dot == activeDot ? value : charge, centerX - 2 + (dot - 1) * 7,
+                        centerY - (dot == activeDot ? 4 : 2), 4, 4);
+                return;
+            }
             DrawPixels(g, remaining, labelX, textY, value);
             DrawPixels(g, reset, clockX, ClockTop, time);
         }
