@@ -7,7 +7,7 @@ A lavender pixel cloud you can place anywhere inside the Codex window. Click to 
 
 ![小云的动作展示 / Yun Cloud animation preview](motion.gif)
 
-[v1.0.2 更新说明 / Release notes](RELEASE-v1.0.2.md)
+[v1.0.3 更新说明 / Release notes](RELEASE-v1.0.3.md)
 
 ## 中文
 
@@ -22,7 +22,8 @@ A lavender pixel cloud you can place anywhere inside the Codex window. Click to 
 | 点一下 | 小云跳一下，弹出带重置倒计时的额度电池，约 10 秒后收起 |
 | 看额度 | 右侧紫色显示周额度，左侧蓝色仅在账号有五小时额度时出现 |
 | 长按 | 约 3 秒的 `0` 和 `1` 代码雨，伴有轻键盘声 |
-| 一起工作 | 思考、搜索、写代码、运行命令、操作浏览器、看图、画图、子代理和上下文压缩各有动作。完成时会跳起来闪金光 |
+| 一起工作 | 思考、搜索、写代码、运行命令、操作浏览器、看图、画图、子代理、重连和压缩上下文各有动作 |
+| 完成提醒 | 完成时小云会跳起来闪金光，连汪三声。切到其他窗口后也能听到已跟踪任务的完成提醒 |
 | 休息一会儿 | 白天摸鱼，夜间空闲时戴睡帽打盹。切出 Codex 后小云自动隐藏 |
 
 ### 适配与隐私
@@ -44,7 +45,8 @@ A lavender pixel cloud you can place anywhere inside the Codex window. Click to 
 | Click | A little hop opens the allowance display for around 10 seconds |
 | Check allowance | The purple battery on the right shows the weekly allowance. The blue battery on the left appears when a five-hour allowance is available. Both show a reset countdown |
 | Press and hold | Three seconds of falling `0`s and `1`s with soft keyboard sounds |
-| Work together | Animations for thinking, searching, coding, commands, browsing, images, subagents, and context compaction. A golden sparkle marks a finished turn |
+| Work together | Animations for thinking, searching, coding, commands, browsing, images, subagents, reconnecting, and context compaction |
+| Finish a turn | The cloud hops, sparkles gold, and gives three little barks. You can still hear a tracked task finish after switching windows |
 | Take a break | It pets a fish by day and dons a sleeping cap when idle at night. It hides when you switch away from the Codex window |
 
 ### Compatibility and privacy

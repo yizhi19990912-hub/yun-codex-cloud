@@ -59,6 +59,7 @@ static class Program
                 }
             }
             File.WriteAllBytes(Path.Combine(args[1], "biu.wav"), CompletionCue.Sound());
+            File.WriteAllBytes(Path.Combine(args[1], "complete.wav"), CompletionCue.FinishedSound());
             return;
         }
         if (args.Length == 2 && args[0] == "--check")
@@ -126,7 +127,7 @@ static class Program
         var captions = new[] { "搜索", "跑命令", "写代码", "预览图片", "操作浏览器", "重新连接",
             "生图画板", "子代理交接", "压缩上下文", "夜晚待机", "白天待机", "长按彩蛋", "操作失败", "思考" };
         const int columns = 7, cellWidth = 148, cellHeight = 150;
-        for (int frame = 0; frame < 80; frame++)
+        for (int frame = 0; frame * 40 < CloudArt.RainDuration + 200; frame++)
         {
             long elapsed = frame * 40;
             using (var sheet = new Bitmap(columns * cellWidth, 2 * cellHeight))
@@ -179,7 +180,7 @@ sealed class CompletionCue
             idleSince = -1;
             if (signal.When <= handledTerminal) return false;
             handledTerminal = signal.When;
-            return signal.Stage == TurnStage.Completed && now - fallbackAt >= 5000;
+            return !signal.Quiet && signal.Stage == TurnStage.Completed && now - fallbackAt >= 5000;
         }
         if (!attached || running)
         {
@@ -198,7 +199,19 @@ sealed class CompletionCue
 
     const int SampleRate = 24000;
 
-    internal static byte[] Sound()
+    internal static byte[] Sound() { return Wave(Chirp()); }
+
+    internal static byte[] FinishedSound()
+    {
+        // One playback, so each bark has room to finish without reopening the device.
+        var bark = Chirp();
+        const int gap = SampleRate * 310 / 1000;
+        var samples = new short[2 * gap + bark.Length];
+        for (int i = 0; i < 3; i++) Array.Copy(bark, 0, samples, i * gap, bark.Length);
+        return Wave(samples);
+    }
+
+    static short[] Chirp()
     {
         var samples = new short[3360];
         double phase = 0;
@@ -210,15 +223,17 @@ sealed class CompletionCue
             double envelope = Math.Min(1, t * 25) * Math.Pow(1 - t, 1.9);
             samples[i] = (short)(4600 * envelope * (Math.Sin(phase) + .14 * Math.Sin(2 * phase)));
         }
-        return Wave(samples);
+        return samples;
     }
 
     internal static byte[] KeyboardRainSound()
     {
         var random = new Random(27);
         var samples = new short[SampleRate * CloudArt.RainDuration / 1000];
-        for (int start = SampleRate / 14; start < samples.Length - 1200; start += random.Next(1150, 3400))
+        for (int beat = 0; beat < CloudArt.RainTaps; beat++)
         {
+            int start = CloudArt.RainTapMs(beat) * SampleRate / 1000;
+            if (start + 1200 > samples.Length) break;
             double strength = random.Next(1500, 3200);
             double tone = random.Next(900, 1750) * 2 * Math.PI / SampleRate;
             for (int tick = 0; tick < 920; tick++)
@@ -529,7 +544,7 @@ sealed class Widget : Form
     const int CompletionLoop = 1200, CompletionMotion = 1050, CompletionRepeats = 3;
     internal const int CompletionDuration = CompletionLoop * CompletionRepeats;
     const int CloudSize = 40, IconWidth = 46, FullWidth = 112, HeightDip = 54;
-    const int ToolHoldDuration = 3000, InputQuietPeriod = 400;
+    const int ToolHoldDuration = 3000, InputQuietPeriod = 950;
     const int ClickBounceDuration = 380, ClickFrameInterval = 15;
     const int QuotaRefreshInterval = 60000, QuotaRetryDelay = 15000, QuotaResultDisplayTime = 3000;
     internal const float MascotScale = 1.5f;
@@ -584,14 +599,17 @@ sealed class Widget : Form
     readonly Timer timer = new Timer { Interval = 45 };
     readonly Stopwatch age = Stopwatch.StartNew();
     readonly CompletionCue completion = new CompletionCue();
-    readonly SoundPlayer completionSound = new SoundPlayer(new MemoryStream(CompletionCue.Sound(), false));
-    readonly SoundPlayer rainSound = new SoundPlayer(new MemoryStream(CompletionCue.KeyboardRainSound(), false));
+    static readonly byte[] clickSound = CompletionCue.Sound();
+    static readonly byte[] completionSound = CompletionCue.FinishedSound();
+    static readonly byte[] rainSound = CompletionCue.KeyboardRainSound();
     IntPtr target, checkedForeground;
     IntPtr activityTarget;
     Point down, pointerOffset, lastPointer;
+    PointF eyePosition;
+    long eyeTime = -1, followUntil;
     Point? freePoint;
     bool freePointRelative;
-    bool pressed, dragging, heldAction;
+    bool pressed, dragging, heldAction, jumpFramePending, rainFramePending;
     long pressedAt, rainAt = -10000;
     long jumpAt = -1000, completedAt = -1, pendingCompletion = -1, hideAt, nextQuota, nextBusy, nextWindow;
     long reconnectAt = -1, reconnectUntil, lastForegroundInput = -10000, nextPaint;
@@ -611,6 +629,7 @@ sealed class Widget : Form
     bool quotaLoading;
     Task<Quota> quotaRequest;
     Task<CloudActivity> activityRequest;
+    TurnSignal watchedTurn;
 
     internal Widget()
     {
@@ -632,7 +651,7 @@ sealed class Widget : Form
         MouseMove += MoveDrag;
         MouseUp += EndDrag;
         Load += (sender, e) => { timer.Tick += Tick; timer.Start(); Tick(sender, e); };
-        FormClosed += (sender, e) => { timer.Dispose(); menu.Dispose(); completionSound.Dispose(); rainSound.Dispose(); layer.Dispose(); };
+        FormClosed += (sender, e) => { timer.Dispose(); menu.Dispose(); layer.Dispose(); };
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -690,6 +709,44 @@ sealed class Widget : Form
         long now = age.ElapsedMilliseconds;
         var foreground = Native.GetForegroundWindow();
         bool foregroundChanged = foreground != checkedForeground;
+        // Track motion independently of the keyboard pause and the slower idle animation.
+        if (target != IntPtr.Zero && foreground == target)
+        {
+            var pointer = Cursor.Position;
+            uint input = Native.LastInputTick();
+            if (pointer != lastPointer)
+            {
+                followUntil = now + 180;
+                lastInteraction = now;
+            }
+            else if (input != 0 && input != lastInputTick)
+            {
+                lastForegroundInput = lastInteraction = now;
+                followUntil = 0;
+            }
+            lastPointer = pointer;
+            lastInputTick = input;
+        }
+        else followUntil = 0;
+        bool following = now < followUntil;
+        if (!foregroundChanged && target != IntPtr.Zero && foreground == target && layerVisible &&
+            !pressed && !dragging && !jumpFramePending && !rainFramePending && now - jumpAt >= ClickBounceDuration && now - rainAt >= CloudArt.RainDuration &&
+            !(hideAt > 0 && now >= hideAt && now - hideAt < 150))
+        {
+            bool typing = now - lastForegroundInput < InputQuietPeriod;
+            if (following && (typing || now < nextPaint && now < nextWindow))
+            {
+                if (timer.Interval != ClickFrameInterval) timer.Interval = ClickFrameInterval;
+                using (var g = layer.DrawAt(ClientSize)) PaintCompanion(g);
+                layer.Present(Handle, 255);
+                return;
+            }
+            if (typing)
+            {
+                if (timer.Interval != 60) timer.Interval = 60;
+                return;
+            }
+        }
         if (foregroundChanged || now >= nextWindow)
         {
             checkedForeground = foreground;
@@ -702,20 +759,7 @@ sealed class Widget : Form
         bool codexActive = target != IntPtr.Zero && Native.IsWindowVisible(target) && !Native.IsIconic(target);
         if (codexActive && BeginLongPress(now, Capture))
         {
-            try { rainSound.Play(); }
-            catch (InvalidOperationException) { }
-        }
-        if (target != IntPtr.Zero && foreground == target)
-        {
-            uint input = Native.LastInputTick();
-            var pointer = Cursor.Position;
-            if (input != 0 && input != lastInputTick)
-            {
-                lastInputTick = input;
-                lastInteraction = now;
-                if (pointer == lastPointer) lastForegroundInput = now;
-            }
-            lastPointer = pointer;
+            PlayCue(rainSound);
         }
         bool inputQuiet = now - lastForegroundInput >= InputQuietPeriod;
         bool jumping = now - jumpAt < ClickBounceDuration;
@@ -749,15 +793,19 @@ sealed class Widget : Form
         {
             bool attached = codexActive && target == activityTarget;
             var sample = activityRequest.GetAwaiter().GetResult();
-            if (attached && sample.RetryWhen > seenRetry)
+            if (attached && sample.RetryWhen != default(DateTime))
             {
                 seenRetry = sample.RetryWhen;
-                if (seenRetry >= listeningSince && DateTime.UtcNow - seenRetry < TimeSpan.FromSeconds(5))
+                if (reconnectAt < 0)
                 {
-                    if (reconnectAt < 0) reconnectAt = now;
-                    reconnectUntil = now + ToolHoldDuration;
+                    reconnectAt = now;
+                    nextPaint = 0;
                 }
+                // Keep the animation phase across repeated polls of the same warning.
+                reconnectUntil = now + ToolHoldDuration;
             }
+            else if (attached && reconnectAt >= 0 && now - reconnectAt >= ToolHoldDuration)
+                reconnectAt = -1;
             if (attached && sample.FailureWhen > seenFailure)
             {
                 seenFailure = sample.FailureWhen;
@@ -769,25 +817,50 @@ sealed class Widget : Form
                 signal.When >= listeningSince && DateTime.UtcNow - signal.When < TimeSpan.FromSeconds(12);
             if (freshEnd && signal.When >= seenRetry) reconnectAt = -1;
             latestMotion = attached ? sample : null;
-            if (completion.Observe(sample.Busy, now, attached,
-                freshEnd && reconnectAt < 0 ? signal : null)) pendingCompletion = now;
+            watchedTurn = signal != null && signal.Stage == TurnStage.Started ? signal : null;
+            bool confirmed = freshEnd && reconnectAt < 0;
+            bool wasBusy = completion.Busy;
+            // Only use the legacy idle fallback for logs with no turn markers.
+            bool trackBusy = attached && (sample.Busy || signal == null);
+            if (completion.Observe(sample.Busy, now, confirmed || trackBusy, confirmed ? signal : null))
+                pendingCompletion = now;
             else if (completion.Busy)
             {
                 pendingCompletion = -1;
                 completedAt = -1;
             }
+            if (completion.Busy != wasBusy) nextPaint = 0;
             activityRequest = null;
         }
         UpdateToolMotion(latestMotion, now);
-        if (codexActive && inputQuiet && activityRequest == null && now >= nextBusy)
+        // Let a new log write wake the idle cloud after the typing pause.
+        bool wake = !completion.Busy && !toolRunning && now >= nextBusy - 700 && CloudActivityReader.ChangePending;
+        if (codexActive && inputQuiet && activityRequest == null && (now >= nextBusy || wake))
         {
             nextBusy = now + (completion.Busy || toolRunning ? 320 : 900);
             var handle = target;
             activityTarget = handle;
             activityRequest = Task.Run(() => CloudActivityReader.Read());
         }
+        else if (!codexActive && watchedTurn != null && activityRequest == null && now >= nextBusy)
+        {
+            var turn = watchedTurn;
+            nextBusy = now + 800;
+            activityTarget = IntPtr.Zero;
+            activityRequest = Task.Run(() => CloudActivityReader.Follow(turn));
+        }
+        if (pendingCompletion >= 0 && now - rainAt >= CloudArt.RainDuration && now - failureAt >= CloudArt.FailureDuration)
+        {
+            if (now - pendingCompletion < 15000)
+            {
+                if (codexActive) completedAt = now;
+                PlayCue(completionSound);
+            }
+            pendingCompletion = -1;
+        }
         if (completion.Busy) lastInteraction = now;
-        int tickInterval = codexActive ? (jumping ? ClickFrameInterval : 45) : 200;
+        bool rains = now - rainAt < CloudArt.RainDuration;
+        int tickInterval = codexActive ? (jumping || following ? ClickFrameInterval : rains ? 30 : 45) : 200;
         if (timer.Interval != tickInterval) timer.Interval = tickInterval;
         if (!codexActive)
         {
@@ -801,7 +874,6 @@ sealed class Widget : Form
         }
         uint dpi = Native.GetDpiForWindow(target);
         scale = Math.Max(96, dpi) / 96f;
-        bool rains = now - rainAt < CloudArt.RainDuration;
         if (!dragging) cloudInset = rains || !Expanded ? 0 : FiveHourInset(quota);
         var size = dragging ? ClientSize : new Size(
             S(rains ? (int)Math.Ceiling(IconDisplayWidth * CloudArt.RainScale) :
@@ -820,24 +892,17 @@ sealed class Widget : Form
         if (Width != size.Width || Height != size.Height) nextPaint = 0;
         if (!restoreLayer && (Location != fitted || Size != size))
             Native.SetWindowPos(Handle, TopmostWindow, fitted.X, fitted.Y, size.Width, size.Height, NoActivate);
-        if (pendingCompletion >= 0 && now - rainAt >= CloudArt.RainDuration && now - failureAt >= CloudArt.FailureDuration)
-        {
-            if (now - pendingCompletion < 15000)
-            {
-                completedAt = now;
-                PlayBiu();
-            }
-            pendingCompletion = -1;
-        }
         visualFrame = (int)(now / 105);
         bool animating = completion.Busy || now < toolVisibleUntil || toolRunning || dragging || reconnectAt >= 0 ||
             rains ||
             now - failureAt < CloudArt.FailureDuration ||
             completedAt >= 0 && now - completedAt < CompletionDuration;
         // Keep the last frame while the user is typing.
-        if (restoreLayer || jumping || nextPaint == 0 || now >= nextPaint && (inputQuiet || pressed))
+        if (restoreLayer || following || jumping || jumpFramePending || (rainFramePending && !rains) || nextPaint == 0 || now >= nextPaint && (rains || inputQuiet || pressed))
         {
-            nextPaint = now + (animating ? 40 : quotaLoading || now - lastInteraction >= CloudArt.IdleDelay ? 120 : 200);
+            jumpFramePending = jumping;
+            rainFramePending = rains;
+            nextPaint = now + (rains ? 25 : animating ? 40 : quotaLoading || now - lastInteraction >= CloudArt.IdleDelay ? 120 : 200);
             using (var g = layer.DrawAt(size)) PaintCompanion(g);
             layer.Present(Handle, 255);
             if (restoreLayer)
@@ -962,8 +1027,21 @@ sealed class Widget : Form
 
     void PlayBiu()
     {
-        try { completionSound.Play(); }
-        catch (InvalidOperationException) { }
+        PlayCue(clickSound);
+    }
+
+    static void PlayCue(byte[] samples)
+    {
+        // Reopen the default output for each cue without waiting on the UI thread.
+        Task.Run(() => {
+            try
+            {
+                using (var stream = new MemoryStream(samples, false))
+                using (var player = new SoundPlayer(stream)) player.PlaySync();
+            }
+            catch (InvalidOperationException) { }
+            catch (System.IO.IOException) { }
+        });
     }
 
     void PaintCompanion(Graphics g)
@@ -972,8 +1050,10 @@ sealed class Widget : Form
         long now = age.ElapsedMilliseconds;
         double bounce = Math.Max(0, Math.Sin(Math.PI * Math.Min(1, (now - jumpAt) / (double)ClickBounceDuration))) * 6;
         var cursor = PointToClient(Cursor.Position);
-        var gaze = GazeAt(new Point((int)((cursor.X - S(cloudInset)) / (scale * MascotScale)), (int)(cursor.Y / (scale * MascotScale))),
-            new Point(22, 30));
+        var aim = GazeAt(new PointF((cursor.X - S(cloudInset)) / (scale * MascotScale),
+            cursor.Y / (scale * MascotScale)), new PointF(22, 30));
+        var gaze = eyePosition = eyeTime < 0 ? aim : EaseEyes(eyePosition, aim, now - eyeTime);
+        eyeTime = now;
         long celebration = completedAt < 0 ? -1 : now - completedAt;
         int lift = Math.Max((int)Math.Round(bounce), CompletionBounce(celebration));
         bool reconnecting = reconnectAt >= 0;
@@ -991,6 +1071,7 @@ sealed class Widget : Form
         if (activeTool == CloudTool.Delegate || activeTool == CloudTool.Compact)
         {
             int animationLength = activeTool == CloudTool.Delegate ? CloudArt.HandoffDuration : CloudArt.CompactDuration;
+            if (activeTool == CloudTool.Compact && toolRunning) toolElapsed %= ToolHoldDuration;
             pose.ToolElapsed = Math.Min(animationLength - 1, toolElapsed * animationLength / ToolHoldDuration);
         }
         pose.RainElapsed = now - rainAt;
@@ -1023,11 +1104,17 @@ sealed class Widget : Form
         return phase < CompletionMotion ? phase * 2 / 3 : -1;
     }
 
-    internal static Point GazeAt(Point cursor, Point center)
+    internal static PointF EaseEyes(PointF from, PointF to, long elapsed)
+    {
+        float blend = (float)(1 - Math.Exp(-Math.Min(32, Math.Max(1, elapsed)) / 34.0));
+        return new PointF(from.X + (to.X - from.X) * blend, from.Y + (to.Y - from.Y) * blend);
+    }
+
+    internal static PointF GazeAt(PointF cursor, PointF center)
     {
         double dx = cursor.X - center.X, dy = cursor.Y - center.Y;
         double divisor = Math.Max(20, Math.Sqrt(dx * dx + dy * dy));
-        return new Point((int)Math.Round(3 * dx / divisor), (int)Math.Round(3 * dy / divisor));
+        return new PointF((float)(3 * dx / divisor), (float)(3 * dy / divisor));
     }
 
     internal static string FormatCountdown(TimeSpan time)
@@ -1042,7 +1129,7 @@ sealed class Widget : Form
     }
 
     internal static void Draw(Graphics g, bool expanded, bool spinning, bool blink, int bounce, int frame,
-        Quota counter, Point gaze, long celebration, CloudPose pose = default(CloudPose), float mascotScale = 1,
+        Quota counter, PointF gaze, long celebration, CloudPose pose = default(CloudPose), float mascotScale = 1,
         int cloudInset = 0, bool quotaLoading = false)
     {
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1288,7 +1375,7 @@ sealed class Widget : Form
         g.PixelOffsetMode = offset;
     }
 
-    static void DrawCloudFace(Graphics g, int x, int y, bool blink, bool bouncing, Point gaze, bool cheering, bool coding,
+    static void DrawCloudFace(Graphics g, int x, int y, bool blink, bool bouncing, PointF gaze, bool cheering, bool coding,
         bool searching)
     {
         var smoothing = g.SmoothingMode;
@@ -1304,7 +1391,7 @@ sealed class Widget : Form
         }
         else if (searching)
         {
-            int eye = y + 17 + gaze.Y;
+            float eye = y + 17 + gaze.Y;
             CloudArt.PixelEye(g, x + 10 + gaze.X, eye, 4, 5);
             CloudArt.PixelEye(g, x + 24 + gaze.X, eye - 1, 4, 6);
             g.FillRectangle(Brushes.White, x + 24 + gaze.X, eye - 4.75f, 2, .8f);
@@ -1317,7 +1404,7 @@ sealed class Widget : Form
         }
         else
         {
-            int eyeY = y + (bouncing ? 13 : 16) + gaze.Y;
+            float eyeY = y + (bouncing ? 13 : 16) + gaze.Y;
             CloudArt.PixelEye(g, x + 10 + gaze.X, eyeY, 4, 6);
             CloudArt.PixelEye(g, x + 24 + gaze.X, eyeY, 4, 6);
         }

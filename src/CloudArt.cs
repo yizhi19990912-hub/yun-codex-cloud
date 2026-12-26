@@ -40,11 +40,6 @@ static class CloudArt
     static readonly SolidBrush FormulaInk = new SolidBrush(Color.FromArgb(119, 111, 164));
     static readonly Font FormulaFont = new Font("Segoe UI", 6.5f, FontStyle.Regular, GraphicsUnit.Pixel);
     static readonly string[] Formulas = { "a²+b²=c²", "y=sin x", "∫f(x)dx", "Σx/n", "x→∞", "P(A|B)", "√(x²+y²)", "exp(iπ)=-1" };
-    static readonly SolidBrush RainInk = new SolidBrush(Color.FromArgb(96, 69, 172));
-    static readonly SolidBrush RainMid = new SolidBrush(Color.FromArgb(134, 111, 198));
-    static readonly SolidBrush RainTrail = new SolidBrush(Color.FromArgb(173, 153, 217));
-    static readonly byte[] ZeroDigits = { 2, 5, 5, 5, 2 };
-    static readonly byte[] OneDigits = { 2, 6, 2, 2, 7 };
     static readonly Rectangle[] CommandPanels =
     {
         new Rectangle(1, 4, 14, 10), new Rectangle(27, 3, 16, 12),
@@ -57,7 +52,24 @@ static class CloudArt
     internal const int SpinDuration = 1120;
     internal const int HandoffDuration = 1850;
     internal const int CompactDuration = 1900;
-    internal const int RainDuration = 3000;
+    internal const int RainRise = 300, RainFall = 3000, RainReturn = 250;
+    internal const int RainDuration = RainRise + RainFall + RainReturn;
+    internal const int RainTaps = 53;
+    static readonly int[] RainSwing = { 0, 3, -2, 2, -3, -1, 3, -2, 1, 0, -3 };
+    internal static int RainTapMs(int i)
+    {
+        if (i >= RainTaps) return RainRise + RainFall;
+        return RainRise + (RainFall * i + RainTaps / 2) / RainTaps + RainSwing[i % RainSwing.Length];
+    }
+
+    // Interpolate the very same strikes used to synthesize the keyboard track.
+    static double RainPhase(long ms)
+    {
+        int i = 0;
+        while (i + 1 < RainTaps && RainTapMs(i + 1) <= ms) i++;
+        int start = RainTapMs(i);
+        return i + (ms - start) / (double)(RainTapMs(i + 1) - start);
+    }
     internal const int FailureDuration = 3000;
     internal const float RainScale = 1.5f;
     const int HandoffReveal = 410;
@@ -84,11 +96,10 @@ static class CloudArt
 
     internal static void CodeRain(Graphics g, long elapsed)
     {
-        g.SmoothingMode = SmoothingMode.None;
-        double rise = Math.Sin(Math.PI / 2 * Math.Min(1, elapsed / 400.0));
-        double settle = Math.Min(1, (RainDuration - elapsed) / 180.0);
-        float zoom = .75f + .25f * (float)(rise * settle);
-        int top = 16 - (int)Math.Round(14 * rise * settle) + (int)Math.Round(Math.Sin(elapsed * .007));
+        double t = Math.Max(0, Math.Min(1, Math.Min(elapsed / (double)RainRise, (RainDuration - elapsed) / (double)RainReturn)));
+        float lift = (float)(t * t * (3 - 2 * t));
+        float zoom = .62f + .38f * lift;
+        float top = 28 - lift * (26 - .65f * (float)Math.Sin(elapsed * .005));
         var saved = g.Save();
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TranslateTransform(22.5f, top);
@@ -104,23 +115,83 @@ static class CloudArt
         CodexFace(g, -20, -7);
         g.Restore(saved);
 
-        int start = top + (int)Math.Round(24 * zoom);
-        for (int column = 0; column < 12; column++)
+        if (lift > 0 && elapsed >= RainTapMs(0)) GlyphRain.Draw(g, elapsed, top + 24 * zoom, lift);
+    }
+
+    static class GlyphRain
+    {
+        // Thin, mirrored terminal glyphs on a 5 x 7 grid. No dependency on installed CJK fonts.
+        static readonly GraphicsPath[] Glyphs = MakeGlyphs();
+        // Two staggered columns advance exactly one row per tap. Others drift around them.
+        static readonly double[] Delay = { 2.65, .8, 3.7, 1.5, 0, 3.1, 1.15, 5, .45, 2.15 };
+        static readonly double[] Speed = { .94, 1.10, .82, 1.17, 1, .99, .80, 1, .91, 1.15 };
+        static readonly int[] Period = { 13, 10, 11, 14, 10, 12, 9, 10, 12, 13 };
+        static GraphicsPath[] MakeGlyphs()
         {
-            bool near = column % 2 == 0;
-            float unit = near ? .64f : .54f;
-            float spacing = near ? 4.05f : 3.65f;
-            float travel = elapsed * (.0215f + .0025f * (column % 5));
-            float head = (10.5f + travel + column * 5.37f) % 34;
-            int changes = (int)(travel / 5);
-            for (int digit = 0; digit < 7; digit++)
+            string[] strokes = {
+                "100106174756514010", "123037 1757", "01104051520757", "005034565707",
+                "005017", "000617475650", "00505707", "00500757", "0050 2037", "500007 0343",
+                "0007 0057 5057", "0057 5007", "50100102134354564707", "0007 0050524303 2357",
+                "0015273550", "0007 0050 0343 0757", "5057 50000353 2357", "0310204357 1343",
+                "025247 203407", "1037 0241 0453", "0050 02523417", "0011 5107",
+                "0103 50533707", "0050 0353 302617", "5507 2015", "0050 5207 2557",
+                "0151 525737 002407", "0032 5107", "5005 2307", "0103 2052 5437",
+                "0353 2126", "0131 1545", "0033 5033 3337", "510107 0353"
+            };
+            var paths = new GraphicsPath[strokes.Length];
+            for (int i = 0; i < paths.Length; i++)
             {
-                float y = start + head - digit * spacing;
-                if (y < start || y + 5 * unit > 53.8f) continue;
-                bool one = ((changes + column * 3 + digit * 5) & 2) != 0;
-                var ink = near && digit <= 1 ? RainInk : digit <= 3 ? RainMid : RainTrail;
-                BinaryDigit(g, 7.2f + column * 2.65f, y, unit, one ? OneDigits : ZeroDigits, ink);
+                var path = paths[i] = new GraphicsPath();
+                foreach (string stroke in strokes[i].Split(' '))
+                {
+                    path.StartFigure();
+                    var points = new PointF[stroke.Length / 2];
+                    for (int k = 0; k < points.Length; k++)
+                        points[k] = new PointF(('5' - stroke[k*2]) * .37f, (stroke[k*2+1] - '0') * .39f);
+                    path.AddLines(points);
+                }
             }
+            return paths;
+        }
+
+        internal static void Draw(Graphics g, long ms, float bottom, float lift)
+        {
+            // The letters stay registered to the grid. Only the light front moves down each column.
+            double beat = RainPhase(ms);
+            double last = RainTaps - 0.0001; // Stop emitting only after the final beat has played out.
+            var state = g.Save();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var ink = new Pen(Color.Empty, .42f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                float lastX = 0, lastY = 0;
+                for (int c = 0; c < Delay.Length; c++)
+                {
+                    double clock = (Math.Min(beat, last) - Delay[c]) * Speed[c];
+                    if (clock < 0) continue;
+                    float x = 5.6f + 3.55f * c;
+                    for (int row = 0; row < 7; row++)
+                    {
+                        float y = 27.35f + row * 3.78f;
+                        double age = clock - row;
+                        if (age < 0 || y <= bottom) continue;
+                        double tail = age % Period[c];
+                        tail += Math.Max(0, beat - last);
+                        if (tail > 6.7) continue;
+                        int seed = c * 731 + row * 419 + (int)(age / Period[c]) * 131;
+                        int tick = (int)((ms + seed % 310) / (210 + seed % 201));
+                        int glyph = ((seed * 37 + tick * 53) ^ (seed >> 3)) % Glyphs.Length;
+                        double strength = Math.Exp(-.56 * Math.Max(0, tail - .40));
+                        double edge = Math.Min(1, (y - bottom) / 1.4) * (row == 6 ? .68 : 1);
+                        int alpha = (int)((126 + seed % 50) * lift * strength * edge);
+                        if (alpha < 5) continue;
+                        ink.Color = Color.FromArgb(alpha, 83, 80, 108);
+                        g.TranslateTransform(x - lastX, y - lastY);
+                        lastX = x; lastY = y;
+                        g.DrawPath(ink, Glyphs[glyph]);
+                    }
+                }
+            }
+            g.Restore(state);
         }
     }
 
@@ -208,13 +279,6 @@ static class CloudArt
             g.DrawString(Formulas[index], FormulaFont, FormulaInk, 1 + 2 * row - drift, 1 + 8 * row);
         }
         g.Restore(clip);
-    }
-
-    static void BinaryDigit(Graphics g, float x, float y, float unit, byte[] rows, Brush ink)
-    {
-        for (int row = 0; row < rows.Length; row++)
-            for (int col = 0; col < 3; col++)
-                if ((rows[row] & (4 >> col)) != 0) g.FillRectangle(ink, x + col * unit, y + row * unit, unit, unit);
     }
 
     internal static void BehindCloud(Graphics g, CloudTool tool, long elapsed)
