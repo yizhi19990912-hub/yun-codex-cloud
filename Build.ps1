@@ -19,20 +19,25 @@ $outline = [Drawing.Drawing2D.GraphicsPath]::new()
 $lavender = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(175, 165, 255))
 try {
     $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $graphics.ScaleTransform(2, 2)
-    $outline.AddBezier(19, 91, 5, 89, 0, 65, 17, 55)
-    $outline.AddBezier(17, 55, 13, 38, 32, 24, 48, 29)
-    $outline.AddBezier(48, 29, 64, 8, 92, 17, 97, 39)
-    $outline.AddBezier(97, 39, 118, 41, 127, 59, 116, 74)
-    $outline.AddBezier(116, 74, 120, 96, 99, 106, 81, 101)
-    $outline.AddBezier(81, 101, 71, 116, 42, 114, 33, 100)
-    $outline.AddBezier(33, 100, 26, 100, 21, 97, 19, 91)
+    $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::Half
+    # Six rounded lobes around (128,128), with the highest point left of center.
+    # Both the animation renderer and the Windows icon use this silhouette.
+    $outline.AddBezier(57, 57, 68, 13, 122, -1, 154, 30)
+    $outline.AddBezier(154, 30, 198, 19, 237, 58, 226, 102)
+    $outline.AddBezier(226, 102, 257, 134, 243, 188, 199, 199)
+    $outline.AddBezier(199, 199, 188, 243, 134, 257, 102, 226)
+    $outline.AddBezier(102, 226, 58, 237, 19, 198, 30, 154)
+    $outline.AddBezier(30, 154, -1, 122, 13, 68, 57, 57)
     $outline.CloseFigure()
+    $bounds = $outline.GetBounds()
+    if ([Math]::Abs($bounds.Width - $bounds.Height) -gt 1) {
+        throw 'The cloud silhouette must have a square aspect ratio.'
+    }
     $graphics.FillPath($lavender, $outline)
     $mask.Save($maskPath, [Drawing.Imaging.ImageFormat]::Png)
 
-    $graphics.FillRectangle([Drawing.Brushes]::White, 47, 62, 9, 13)
-    $graphics.FillRectangle([Drawing.Brushes]::White, 73, 62, 9, 13)
+    $graphics.FillRectangle([Drawing.Brushes]::White, 71, 105, 23, 34)
+    $graphics.FillRectangle([Drawing.Brushes]::White, 151, 105, 23, 34)
     $png = [IO.MemoryStream]::new()
     $writer = [IO.BinaryWriter]::new([IO.File]::Create($iconPath))
     try {

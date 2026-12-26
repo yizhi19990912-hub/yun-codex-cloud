@@ -7,7 +7,7 @@ A lavender pixel cloud you can place anywhere inside the Codex window. Click to 
 
 ![小云的动作展示 / Yun Cloud animation preview](motion.gif)
 
-[v1.0.3 更新说明 / Release notes](RELEASE-v1.0.3.md)
+[v1.0.4 更新说明 / Release notes](RELEASE-v1.0.4.md)
 
 ## 中文
 
